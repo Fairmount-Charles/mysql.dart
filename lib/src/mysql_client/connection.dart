@@ -241,6 +241,16 @@ class MySQLConnection {
   }
 
   void _listenToSocket() {
+    // Socket is both a read stream and a write sink. A read-stream onError
+    // does not observe the independent IOSink.done failure (notably EPIPE on
+    // Linux). Own that future for both the initial and upgraded TLS socket so
+    // a connection failure cannot escape into the application's root zone.
+    unawaited(_socket.done.then<void>((_) {},
+        onError: (Object error, StackTrace stackTrace) {
+      _lastError = error;
+      _connected = false;
+      _failConnectionEstablishedWaiters(error, stackTrace);
+    }));
     _socketSubscription = _socket.listen(
       (data) {
         for (final chunk in _splitPackets(data)) {
@@ -553,8 +563,8 @@ class MySQLConnection {
       final needed = packet.length - _pendingPacketByteCount;
       final available = data.length - offset;
       final count = available < needed ? available : needed;
-      packet.setRange(_pendingPacketByteCount,
-          _pendingPacketByteCount + count, data, offset);
+      packet.setRange(_pendingPacketByteCount, _pendingPacketByteCount + count,
+          data, offset);
       _pendingPacketByteCount += count;
       offset += count;
       if (_pendingPacketByteCount != packet.length) return;
