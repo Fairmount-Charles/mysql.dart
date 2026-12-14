@@ -318,6 +318,35 @@ void main() {
           reason:
               'O pool não deve permitir mais conexões do que maxConnections');
       expect(limitedPool.allConnectionsQty, lessThanOrEqualTo(2));
+
+      // A rejected initial session must also release queued acquisitions.
+      var opened = 0;
+      var rejected = 0;
+      var completed = 0;
+      final recovering = MySQLConnectionPool(host: mysqlTestHost, port: mysqlTestPort,
+        userName: mysqlTestUser, password: mysqlTestPassword,
+        databaseName: mysqlTestDatabase, secure: mysqlTestSecure, maxConnections: 1,
+        onConnectionOpen: (connection) {
+          opened++;
+          if (opened == 1) {
+            throw const MySQLClientException('initial session rejected by fixture');
+          }
+        });
+      try {
+        await Future.wait(List.generate(3, (_) => Future<void>.sync(() => recovering.withConnection((connection) async {
+          final row = await connection.execute('SELECT 1 AS value');
+          expect(row.rows.first.colByName('value'), '1');
+          completed++;
+        })).then<void>((_) {}, onError: (Object error, StackTrace stack) {
+          expect(error, isA<MySQLClientException>());
+          rejected++;
+        }))).timeout(const Duration(seconds: 5));
+        expect(rejected, 1);
+        expect(completed, 2);
+        expect(recovering.allConnectionsQty, lessThanOrEqualTo(1));
+      } finally {
+        await recovering.close();
+      }
     } finally {
       await limitedPool.close();
     }

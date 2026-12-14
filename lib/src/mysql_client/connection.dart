@@ -54,6 +54,7 @@ class MySQLConnection {
   final String _collation;
   final String? _databaseName;
   Future<void> Function(Uint8List data)? _responseCallback;
+  void Function()? _pendingCommandFailure;
   final List<void Function()> _onCloseCallbacks = [];
   bool _inTransaction = false;
   final bool _secure;
@@ -219,16 +220,35 @@ class MySQLConnection {
   }
 
   void _handleSocketClose() {
-    _connected = false;
-    _failConnectionEstablishedWaiters(
-      MySQLClientException("Connection closed"),
-    );
-    _socket.destroy();
+    _forceClose();
+  }
 
-    for (var element in _onCloseCallbacks) {
-      element();
+  void _trackCommand<T>(Completer<T> completer,
+      {StreamSink<ResultSetRow>? Function()? streamSink}) {
+    _pendingCommandFailure = () {
+      // A lost response cannot establish whether the server committed a write.
+      // Use the non-retryable client exception, never a retryable socket error.
+      final error = MySQLClientException(
+          'Connection lost; command outcome is unknown');
+      if (!completer.isCompleted) {
+        completer.completeError(error, StackTrace.current);
+      }
+      final sink = streamSink?.call();
+      if (sink != null) {
+        sink.addError(error, StackTrace.current);
+        unawaited(sink.close());
+      }
+    };
+  }
+
+  Future<T> _writeCommand<T>(Uint8List bytes, Completer<T> completer) {
+    try {
+      _socket.add(bytes);
+    } on Object catch (error) {
+      _lastError = error;
+      _forceClose();
     }
-    _onCloseCallbacks.clear();
+    return completer.future;
   }
 
   bool get _isTransportSecure {
@@ -248,8 +268,7 @@ class MySQLConnection {
     unawaited(_socket.done.then<void>((_) {},
         onError: (Object error, StackTrace stackTrace) {
       _lastError = error;
-      _connected = false;
-      _failConnectionEstablishedWaiters(error, stackTrace);
+      _forceClose();
     }));
     _socketSubscription = _socket.listen(
       (data) {
@@ -257,7 +276,7 @@ class MySQLConnection {
           unawaited(
             _processSocketData(chunk).catchError((Object error, StackTrace st) {
               _lastError = error;
-              _failConnectionEstablishedWaiters(error, st);
+              _forceClose();
             }),
           );
         }
@@ -265,12 +284,13 @@ class MySQLConnection {
       onDone: _handleSocketClose,
       onError: (Object error, StackTrace st) {
         _lastError = error;
-        _failConnectionEstablishedWaiters(error, st);
+        _forceClose();
       },
     );
   }
 
   void _markConnectionEstablished() {
+    _pendingCommandFailure = null;
     _state = _MySQLConnectionState.connectionEstablished;
     _connected = true;
 
@@ -786,6 +806,7 @@ class MySQLConnection {
     // used as a pointer to handle multiple result sets
     IResultSet? currentResultSet;
     IResultSet? firstResultSet;
+    _trackCommand(completer, streamSink: () => sink);
 
     _responseCallback = (data) async {
       try {
@@ -953,9 +974,7 @@ class MySQLConnection {
       }
     };
 
-    _socket.add(packet.encode());
-
-    return _applyQueryTimeout(completer.future, queryTimeout);
+    return _applyQueryTimeout(_writeCommand(packet.encode(), completer), queryTimeout);
   }
 
   /// Execute [callback] inside database transaction
@@ -1227,6 +1246,7 @@ class MySQLConnection {
     );
 
     final completer = Completer<PreparedStmt>();
+    _trackCommand(completer);
 
     /**
      * 0 - initial
@@ -1314,9 +1334,7 @@ class MySQLConnection {
       }
     };
 
-    _socket.add(packet.encode());
-
-    return completer.future;
+    return _writeCommand(packet.encode(), completer);
   }
 
   Future<IResultSet> _executePreparedStmt(
@@ -1373,6 +1391,7 @@ class MySQLConnection {
     // support for iterable result set
     IterablePreparedStmtResultSet? iterableResultSet;
     StreamSink<ResultSetRow>? sink;
+    _trackCommand(completer, streamSink: () => sink);
 
     _responseCallback = (data) async {
       try {
@@ -1540,9 +1559,7 @@ class MySQLConnection {
       }
     };
 
-    _socket.add(payload.encodePacket(0));
-
-    return completer.future;
+    return _writeCommand(payload.encodePacket(0), completer);
   }
 
   // adicionei esta função para determinar os tipos
@@ -1698,6 +1715,9 @@ class MySQLConnection {
 
     _connected = false;
     _state = _MySQLConnectionState.closed;
+    final failure = _pendingCommandFailure;
+    _pendingCommandFailure = null;
+    failure?.call();
     _failConnectionEstablishedWaiters(
       _lastError ?? MySQLClientException("Connection closed"),
     );

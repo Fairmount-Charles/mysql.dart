@@ -85,6 +85,7 @@ class MySQLConnectionPool {
   final List<_PooledConnection> _idleConnections = [];
   final Queue<Completer<_PooledConnection>> _waiters = Queue();
   int _pendingConnections = 0;
+  bool _wakingWaiter = false;
 
   /// Creates new pool
   ///
@@ -254,6 +255,8 @@ class MySQLConnectionPool {
 
   Future<_PooledConnection> _createAndTrackConnection() async {
     _pendingConnections++;
+    MySQLConnection? opening;
+    var tracked = false;
     try {
       final conn = await MySQLConnection.createConnection(
         host: host,
@@ -270,6 +273,7 @@ class MySQLConnectionPool {
         autoPreparedStatementCacheCapacity: autoPreparedStatementCacheCapacity,
       );
 
+      opening = conn;
       await conn.connect(timeoutMs: timeoutMs);
       if (timeZone != null) {
         await conn.execute('SET time_zone = :tz', {'tz': timeZone});
@@ -286,9 +290,18 @@ class MySQLConnectionPool {
         _activeConnections.remove(pooled);
       });
 
+      tracked = true;
       return pooled;
     } finally {
+      if (!tracked) {
+        opening?.getSocket().destroy();
+      }
       _pendingConnections--;
+      // No callback has started for these queued acquisitions. A failed open
+      // frees capacity; it must not strand waiters until unrelated new work.
+      if (!tracked) {
+        _wakeNextWaiter();
+      }
     }
   }
 
@@ -407,23 +420,31 @@ class MySQLConnectionPool {
   }
 
   void _wakeNextWaiter() {
-    if (_waiters.isEmpty) {
+    if (_waiters.isEmpty || _wakingWaiter) {
       return;
     }
-
+    _wakingWaiter = true;
     unawaited(() async {
-      while (_waiters.isNotEmpty) {
-        final waiter = _waiters.removeFirst();
-        try {
-          final pooled = await _getFreeConnection();
-          if (!waiter.isCompleted) {
-            waiter.complete(pooled);
+      try {
+        while (_waiters.isNotEmpty) {
+          final waiter = _waiters.removeFirst();
+          try {
+            final pooled = await _getFreeConnection();
+            if (!waiter.isCompleted) {
+              waiter.complete(pooled);
+            }
+            return;
+          } catch (error, stackTrace) {
+            if (!waiter.isCompleted) {
+              waiter.completeError(error, stackTrace);
+            }
           }
-          return;
-        } catch (error, stackTrace) {
-          if (!waiter.isCompleted) {
-            waiter.completeError(error, stackTrace);
-          }
+        }
+      } finally {
+        _wakingWaiter = false;
+        if (_waiters.isNotEmpty && (_idleConnections.isNotEmpty ||
+            allConnectionsQty + _pendingConnections < maxConnections)) {
+          _wakeNextWaiter();
         }
       }
     }());
